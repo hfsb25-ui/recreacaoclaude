@@ -7,6 +7,7 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { erroDaFuncao } from "@/components/admin/MensagemQuartoDialog";
 
 interface ReportConfig {
   id: string;
@@ -88,12 +89,12 @@ export const RecreationReportManager = () => {
 
   const sendNow = async () => {
     setSending(true);
-    const { data, error } = await db.rpc("send_recreation_report", { p_force: true });
+    const { data, error } = await supabase.functions.invoke("whatsapp-atendimento", { body: { acao: "relatorio" } });
     setSending(false);
-    if (error) return toast.error("Erro ao enviar o relatório");
-    const sent = (data as { sent: number; reason?: string })?.sent ?? 0;
-    if (sent > 0) toast.success(`Relatório enviado para ${sent} número(s)`);
-    else toast.error((data as { reason?: string })?.reason || "Nenhum número ativo para receber");
+    if (error || data?.error) return toast.error(`Relatório não enviado: ${await erroDaFuncao(error, data)}`, { duration: 10000 });
+    const r = data as { enviados: number; total: number; erros: string[] };
+    if (r.erros?.length) toast.warning(`Enviado para ${r.enviados} de ${r.total}. ${r.erros.join(" · ")}`, { duration: 10000 });
+    else toast.success(`Relatório enviado para ${r.enviados} número(s)`);
   };
 
   if (loading) return <p className="text-sm text-muted-foreground">Carregando relatório...</p>;

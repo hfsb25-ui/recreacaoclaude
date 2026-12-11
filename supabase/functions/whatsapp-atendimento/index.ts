@@ -9,6 +9,9 @@
 //    - ver se o encaminhamento está ligado      { acao: "status" }
 //    - ligar o encaminhamento na Evolution      { acao: "ativar" }
 //    - mandar um teste aos números de atendimento { acao: "testar" }
+//    - mandar agora o relatório da recreação       { acao: "relatorio" }
+// 3) O agendamento do banco (pg_cron) chama ?relatorio=<token> de hora em hora;
+//    a função confere dia/horário configurados e manda o relatório.
 //
 // IMPORTANTE: no Supabase, deixe "Verify JWT" DESLIGADO nesta função
 // (a Evolution não manda login; a segurança é o token do endereço e o login checado aqui dentro).
@@ -195,6 +198,56 @@ const receber = async (c: Config, corpo: any) => {
   return { resultados };
 };
 
+// ---------- Relatório da recreação ----------
+
+const enviarRelatorio = async (c: Config) => {
+  const { data: texto, error } = await admin.rpc("build_recreation_report");
+  if (error || !texto) throw new Error(`Não foi possível montar o relatório: ${error?.message ?? "vazio"}`);
+  const { data: lista } = await admin.from("rating_alert_recipients").select("name, phone").eq("is_active", true);
+  const destinos = (lista ?? []) as { name: string; phone: string }[];
+  if (!destinos.length) return { enviados: 0, total: 0, erros: ["Nenhum número ativo para receber (cadastre em Alertas de avaliação)."] };
+  let enviados = 0;
+  const erros: string[] = [];
+  for (const d of destinos) {
+    if (comPais(d.phone).length < 12) {
+      erros.push(`${d.name}: número inválido`);
+      continue;
+    }
+    try {
+      await enviarTexto(c, d.phone, String(texto));
+      enviados++;
+    } catch (e) {
+      erros.push(`${d.name}: ${(e as Error).message}`);
+    }
+  }
+  return { enviados, total: destinos.length, erros };
+};
+
+const relatorioAgendado = async (c: Config) => {
+  const { data: cfg } = await admin
+    .from("whatsapp_config")
+    .select("report_enabled, report_days, report_hour, report_last_sent_at")
+    .eq("id", c.id)
+    .maybeSingle();
+  if (!cfg?.report_enabled) return { ignorado: "desligado" };
+  const partes = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: "America/Sao_Paulo", weekday: "short", hour: "2-digit", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit" })
+      .formatToParts(new Date())
+      .map((p) => [p.type, p.value]),
+  );
+  const dia = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(partes.weekday);
+  const hora = Number(partes.hour);
+  const hoje = `${partes.year}-${partes.month}-${partes.day}`;
+  if (!(cfg.report_days ?? []).includes(dia) || hora !== cfg.report_hour) return { ignorado: "fora do dia/horário" };
+  if (cfg.report_last_sent_at) {
+    const ultimo = new Date(cfg.report_last_sent_at).toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+    if (ultimo === hoje) return { ignorado: "já enviado hoje" };
+  }
+  const r = await enviarRelatorio(c);
+  if (r.enviados > 0) await admin.from("whatsapp_config").update({ report_last_sent_at: new Date().toISOString() }).eq("id", c.id);
+  return r;
+};
+
 // ---------- 2) Pedidos do admin ----------
 
 const usuarioEquipe = async (req: Request) => {
@@ -261,6 +314,13 @@ Deno.serve(async (req) => {
       return resposta(await receber(c, corpo));
     }
 
+    // Chamada do agendamento do banco
+    const tokenRelatorio = url.searchParams.get("relatorio");
+    if (tokenRelatorio !== null) {
+      if (!c || tokenRelatorio !== c.webhook_token) return resposta({ error: "token inválido" }, 401);
+      return resposta(await relatorioAgendado(c));
+    }
+
     // Chamada do admin
     const u = await usuarioEquipe(req);
     if (!u) return resposta({ error: "Não autorizado" }, 401);
@@ -314,6 +374,11 @@ Deno.serve(async (req) => {
         }
       }
       return resposta({ ok: ok > 0, enviados: ok, total: destinos.length });
+    }
+    if (acao === "relatorio") {
+      const r = await enviarRelatorio(c);
+      if (!r.enviados) return resposta({ error: r.erros.join(" · ") || "Não foi possível enviar." }, 400);
+      return resposta({ ok: true, ...r });
     }
     return resposta({ error: "Ação desconhecida" }, 400);
   } catch (e) {
