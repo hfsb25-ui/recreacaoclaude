@@ -136,7 +136,8 @@ begin
       )
       and not l.estornado
       and not l.diaria
-      and coalesce(l.tipo, '') !~* '(cr[eé]dito|pagamento|adiantamento|dep[oó]sito|estorno|desconto)'
+      and l.valor > 0
+      and coalesce(l.tipo, '') !~* '(cr[eé]dito|pagamento|adiantamento|dep[oó]sito|estorno|desconto|receb)'
   )
   select
     coalesce(jsonb_agg(jsonb_build_object(
