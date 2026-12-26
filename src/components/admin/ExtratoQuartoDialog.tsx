@@ -29,7 +29,9 @@ const brl = (n: number) => n.toLocaleString("pt-BR", { style: "currency", curren
 const dia = (iso: string | null) =>
   iso ? new Date(iso).toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "2-digit" }) : "Sem data";
 const hora = (iso: string | null) => (iso ? new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "");
-const ehCredito = (l: Lancamento) => /cr[ée]dito|pagamento|adiantamento|dep[óo]sito|estorno/i.test(`${l.tipo ?? ""}`);
+const ehCredito = (l: Lancamento) => /cr[ée]dito|pagamento|adiantamento|dep[óo]sito/i.test(`${l.tipo ?? ""}`);
+// No TOTVS o débito (consumo, diária) vem negativo e o crédito (pagamento) positivo: aqui o consumo aparece positivo.
+const valorVisivel = (l: Lancamento) => (/d.bito|estorno/i.test(`${l.tipo ?? ""}`) ? -Number(l.valor) : Number(l.valor));
 
 /** Extrato do apto: o que foi lançado na conta no TOTVS (só para a equipe). */
 export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClose: () => void }) => {
@@ -57,8 +59,8 @@ export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClos
   const visiveis = useMemo(() => (itens ?? []).filter((l) => comDiarias || !l.diaria), [itens, comDiarias]);
   const resumo = useMemo(() => {
     const validos = (itens ?? []).filter((l) => !l.estornado);
-    const consumo = validos.filter((l) => !l.diaria && !ehCredito(l)).reduce((t, l) => t + Number(l.valor), 0);
-    const diarias = validos.filter((l) => l.diaria).reduce((t, l) => t + Number(l.valor), 0);
+    const consumo = validos.filter((l) => !l.diaria && /d.bito/i.test(l.tipo ?? "")).reduce((t, l) => t + valorVisivel(l), 0);
+    const diarias = validos.filter((l) => l.diaria).reduce((t, l) => t + valorVisivel(l), 0);
     const creditos = validos.filter((l) => ehCredito(l)).reduce((t, l) => t + Math.abs(Number(l.valor)), 0);
     return { consumo, diarias, creditos };
   }, [itens]);
@@ -115,7 +117,7 @@ export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClos
                   {ls.map((l) => (
                     <li key={l.id} className={`flex items-start gap-3 px-3 py-2 text-sm ${l.estornado ? "opacity-50" : ""}`}>
                       <div className="min-w-0 flex-1">
-                        <div className={`font-medium ${l.estornado ? "line-through" : ""}`}>{l.quantidade && Number(String(l.quantidade).replace(",", ".")) !== 1 ? `${l.quantidade}× ` : ""}{l.item || "—"}</div>
+                        <div className={`font-medium ${l.estornado ? "line-through" : ""}`}>{l.quantidade && Number(String(l.quantidade).replace(",", ".")) !== 1 ? `${Number(String(l.quantidade).replace(",", "."))}× ` : ""}{l.item || "—"}</div>
                         <div className="text-xs text-muted-foreground">
                           {[hora(l.lancado_em || l.data), l.categoria, l.origem, l.tipo, l.lancado_por ? `por ${l.lancado_por}` : null, !l.titular && l.conta_tipo ? `conta ${l.conta_tipo}` : null]
                             .filter(Boolean)
@@ -123,7 +125,7 @@ export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClos
                         </div>
                       </div>
                       {l.estornado && <Badge variant="outline">Estornado</Badge>}
-                      <span className={`whitespace-nowrap font-medium tabular-nums ${ehCredito(l) ? "text-green-700" : ""}`}>{brl(Number(l.valor))}</span>
+                      <span className={`whitespace-nowrap font-medium tabular-nums ${ehCredito(l) ? "text-green-700" : ""}`}>{brl(valorVisivel(l))}</span>
                     </li>
                   ))}
                 </ul>
