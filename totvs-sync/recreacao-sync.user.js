@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS (script único)
 // @namespace    https://github.com/hfsb25-ui/recreacaoclaude
-// @version      2.2.0
+// @version      2.3.0
 // @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") o consumo por apartamento (a cada 30 min) e os lançamentos de cada conta (extrato) do TOTVS PMS SaaS.
 // @match        https://gestaopms.totvshospitalidade.com/*
 // @run-at       document-start
@@ -839,10 +839,11 @@
         (c) => c && c.billingItemName && c.billingAccountItemId && !c.isTribute,
       );
       if (filhos.length) {
-        for (const c of filhos) {
+        for (const [n, c] of filhos.entries()) {
           itens.push({
             ...base,
-            id: c.billingAccountItemId,
+            // os produtos de uma mesma nota podem repetir o código: o id leva a nota + a posição
+            id: `${it.billingAccountItemId}:${n}:${c.billingAccountItemId}`,
             item: c.billingItemName,
             quantidade: c.quantity != null ? String(c.quantity) : null,
             valor: Number(c.total) || 0,
@@ -854,7 +855,10 @@
         itens.push({ ...base, id: it.billingAccountItemId, item: it.billingItemName || it.billingAccountItemTypeName || "", quantidade: null, valor: Number(it.total) || 0 });
       }
     }
-    console.info(`[Recreação] extrato apto ${g.roomNumber}: ${ids.length} conta(s), ${pais.size} lançamento(s), ${itens.length} linha(s)`, ids);
+    console.info(
+      `[Recreação] extrato apto ${g.roomNumber}: ${ids.length} conta(s), ${pais.size} lançamento(s), ${itens.length} linha(s)\n` +
+        itens.map((x) => `  ${dia10(x.data)} | ${x.item} | ${x.quantidade ?? ""} | ${x.valor} | ${x.tipo ?? ""}${x.diaria ? " | diária" : ""}${x.estornado ? " | estornado" : ""}`).join("\n"),
+    );
     return {
       reservation_code: conta.reservationCode || null,
       reservation_item_code: g.reservationItemCode || null,
