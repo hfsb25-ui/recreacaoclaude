@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS (script único)
 // @namespace    https://github.com/hfsb25-ui/recreacaoclaude
-// @version      2.1.0
+// @version      2.2.0
 // @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") o consumo por apartamento (a cada 30 min) e os lançamentos de cada conta (extrato) do TOTVS PMS SaaS.
 // @match        https://gestaopms.totvshospitalidade.com/*
 // @run-at       document-start
@@ -761,74 +761,103 @@
   // Lançamentos do apto: uma linha por produto (ex.: "2× Coca"). O que é de antes do check-in fica de fora.
   // Pega TODAS as contas do apto (titular, acompanhantes, empresa), como o "Extrato Total" da tela de Caixa.
   // Nomes de hóspedes não vão para o app.
+  const dataValida = (v) => (v && !/^0001-/.test(String(v)) ? v : null); // lançamentos de integração vêm com 01/01/0001
   const lancamentosDoApto = async (g, conta) => {
-    // 1) todas as contas do apto (a mesma lista da esquerda na tela de Caixa)
-    const titularPorConta = new Map();
+    // 1) todas as contas do apto (a lista da esquerda na tela de Caixa)
     let ids = [];
     try {
       const sb = await pmsGet(`/pmsbilling/api/BillingAccount/${encodeURIComponent(conta.billingAccountId)}/sidebar?culture=pt-BR`);
       for (const a of (sb && sb.items) || []) {
         const id = a.billingAccountId || a.id;
-        if (!id) continue;
-        ids.push(id);
-        titularPorConta.set(id, !!a.isHolder);
+        if (id) ids.push(id);
       }
     } catch (e) {
       console.warn("[Recreação] contas do apto", g.roomNumber, e);
     }
-    if (!ids.length) ids = [conta.billingAccountId];
-    ids = [...new Set(ids)];
+    ids = [...new Set([conta.billingAccountId, ...ids])];
 
-    // 2) extrato de todas essas contas juntas (com os produtos de cada lançamento)
-    const st = await pmsPost(`/pmsbilling/api/BillingAccount/statement?culture=pt-BR`, {
-      billingAccountId: conta.billingAccountId,
-      billingAccountClosureType: 3,
-      nextCallAccount: false,
-      billingAccountIdSelectedList: ids,
-    });
-    const checkin = dia10(st && (st.arrivalDate || st.reservationItemArrivalDate));
-    const itens = [];
-    for (const ba of (st && st.billingAccounts) || []) {
-      const titular = titularPorConta.get(ba.billingAccountId) || false;
-      for (const it of ba.billingAccountItems || []) {
-        const data = it.billingAccountItemDate || it.creationTime || null;
-        if (checkin && dia10(data) && dia10(data) < checkin) continue; // ex.: pagamento antecipado
-        const base = {
-          data,
-          categoria: it.billingItemCategoryName || null,
-          tipo: it.billingAccountItemTypeName || null,
-          tipo_id: it.billingAccountItemTypeId ?? null,
-          estornado: !!it.wasReversed,
-          diaria: !!it.daily,
-          produto: !!it.isProduct,
-          // na diária a "origem" é o nome do hóspede: não guarda
-          origem: it.daily ? null : it.originName || it.billingItemName || null,
-          conta_tipo: null,
-          titular,
-          lancado_por: it.creatorUserName || null,
-          lancado_em: it.creationTime || null,
-        };
-        const filhos = (it.billingAccountChildrenItems || []).filter((c) => c && c.billingItemName && c.billingAccountItemId && !c.isTribute);
-        if (filhos.length) {
-          for (const c of filhos) {
-            itens.push({
-              ...base,
-              id: c.billingAccountItemId,
-              item: c.billingItemName,
-              quantidade: c.quantity != null ? String(c.quantity) : null,
-              valor: Number(c.total) || 0,
-              estornado: base.estornado || !!c.wasReversed,
-              origem: c.posName || base.origem,
-            });
+    // 2) lançamentos de cada conta (junta tudo, sem repetir)
+    const pais = new Map(); // billingAccountItemId → { it, acc }
+    let checkin = "";
+    for (const id of ids) {
+      try {
+        const d = await pmsGet(`/pmsbilling/api/BillingAccount/${encodeURIComponent(id)}/accountentriescomplete?culture=pt-BR`);
+        for (const acc of (d && d.billingAccountWithAccounts) || []) {
+          const ci = dia10(dataValida(acc.reservationItemArrivalDate) || dataValida(acc.arrivalDate));
+          if (ci && (!checkin || ci < checkin)) checkin = ci;
+          for (const ba of acc.billingAccounts || []) {
+            for (const it of ba.billingAccountItems || []) {
+              if (it.billingAccountItemId && !pais.has(it.billingAccountItemId)) pais.set(it.billingAccountItemId, { it, acc });
+            }
           }
-        } else if (it.billingAccountItemId) {
-          itens.push({ ...base, id: it.billingAccountItemId, item: it.billingItemName || it.billingAccountItemTypeName || "", quantidade: null, valor: Number(it.total) || 0 });
+        }
+      } catch (e) {
+        console.warn("[Recreação] extrato da conta", g.roomNumber, e);
+      }
+      await sleep(80);
+    }
+
+    // 3) produtos de cada lançamento (vêm no extrato da tela, com todas as contas juntas)
+    const filhosPorItem = new Map();
+    try {
+      const st = await pmsPost(`/pmsbilling/api/BillingAccount/statement?culture=pt-BR`, {
+        billingAccountId: conta.billingAccountId,
+        billingAccountClosureType: 3,
+        nextCallAccount: false,
+        billingAccountIdSelectedList: ids,
+      });
+      for (const ba of (st && st.billingAccounts) || []) {
+        for (const it of ba.billingAccountItems || []) {
+          if (!it.billingAccountItemId) continue;
+          if ((it.billingAccountChildrenItems || []).length) filhosPorItem.set(it.billingAccountItemId, it.billingAccountChildrenItems);
+          if (!pais.has(it.billingAccountItemId)) pais.set(it.billingAccountItemId, { it, acc: {} });
         }
       }
+    } catch (e) {
+      console.warn("[Recreação] produtos do extrato", g.roomNumber, e);
     }
+
+    const itens = [];
+    for (const { it, acc } of pais.values()) {
+      const data = dataValida(it.billingAccountItemDate) || dataValida(it.dateParameter) || dataValida(it.creationTime);
+      if (checkin && data && dia10(data) < checkin) continue; // ex.: pagamento antecipado
+      const base = {
+        data,
+        categoria: it.billingItemCategoryName || null,
+        tipo: it.billingAccountItemTypeName || null,
+        tipo_id: it.billingAccountItemTypeId ?? null,
+        estornado: !!it.wasReversed,
+        diaria: !!it.daily,
+        produto: !!it.isProduct,
+        origem: it.daily ? null : it.originName || it.billingItemName || null, // na diária a origem é o nome do hóspede
+        conta_tipo: acc.accountTypeName || null,
+        titular: !!acc.isHolder,
+        lancado_por: it.creatorUserName || null,
+        lancado_em: dataValida(it.creationTime),
+      };
+      const filhos = (filhosPorItem.get(it.billingAccountItemId) || it.billingAccountChildrenItems || []).filter(
+        (c) => c && c.billingItemName && c.billingAccountItemId && !c.isTribute,
+      );
+      if (filhos.length) {
+        for (const c of filhos) {
+          itens.push({
+            ...base,
+            id: c.billingAccountItemId,
+            item: c.billingItemName,
+            quantidade: c.quantity != null ? String(c.quantity) : null,
+            valor: Number(c.total) || 0,
+            estornado: base.estornado || !!c.wasReversed,
+            origem: c.posName || base.origem,
+          });
+        }
+      } else {
+        itens.push({ ...base, id: it.billingAccountItemId, item: it.billingItemName || it.billingAccountItemTypeName || "", quantidade: null, valor: Number(it.total) || 0 });
+      }
+    }
+    console.info(`[Recreação] extrato apto ${g.roomNumber}: ${ids.length} conta(s), ${pais.size} lançamento(s), ${itens.length} linha(s)`, ids);
     return {
-      reservation_code: conta.reservationCode || (st && st.reservationCode) || null,
-      reservation_item_code: g.reservationItemCode || (st && st.reservationItemCode) || null,
+      reservation_code: conta.reservationCode || null,
+      reservation_item_code: g.reservationItemCode || null,
       uh: String(g.roomNumber),
       itens,
     };
@@ -865,6 +894,19 @@
         await sleep(150); // não sobrecarrega o PMS
       }
       if (!quartos.length) throw new Error("não consegui ler nenhum extrato");
+      // o mesmo apto pode vir mais de uma vez (reservas diferentes no mesmo apto): junta, sem repetir lançamento
+      const porUh = new Map();
+      for (const q of quartos) {
+        const atual = porUh.get(q.uh);
+        if (!atual) {
+          porUh.set(q.uh, { ...q, itens: [...q.itens] });
+          continue;
+        }
+        const vistos = new Set(atual.itens.map((x) => x.id));
+        for (const x of q.itens) if (!vistos.has(x.id)) atual.itens.push(x);
+      }
+      quartos.length = 0;
+      quartos.push(...porUh.values());
       const r = await gmRequest({
         method: "POST",
         url: LANCAMENTOS_URL,
