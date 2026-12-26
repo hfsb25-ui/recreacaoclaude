@@ -1,5 +1,5 @@
 -- Lançamentos de cada apto (extrato da conta no TOTVS), enviados pelo script do PMS.
--- Só gestores veem. Nomes de hóspedes não são guardados.
+-- Gestores veem tudo; o hóspede vê o consumo do próprio apto pela função guest_lancamentos. Nomes de hóspedes não são guardados.
 create table if not exists public.pms_lancamentos (
   id text primary key,                 -- billingAccountItemId do TOTVS
   uh text not null,
@@ -7,6 +7,7 @@ create table if not exists public.pms_lancamentos (
   reservation_item_code text,
   data timestamptz,
   item text not null default '',
+  quantidade text,
   categoria text,
   tipo text,
   tipo_id integer,
@@ -63,11 +64,11 @@ begin
     delete from public.pms_lancamentos where uh = q ->> 'uh';
     for i in select * from jsonb_array_elements(coalesce(q -> 'itens', '[]'::jsonb)) loop
       insert into public.pms_lancamentos (
-        id, uh, reservation_code, reservation_item_code, data, item, categoria, tipo, tipo_id, valor,
+        id, uh, reservation_code, reservation_item_code, data, item, quantidade, categoria, tipo, tipo_id, valor,
         estornado, diaria, produto, origem, conta_tipo, titular, lancado_por, lancado_em, atualizado_em)
       values (
         i ->> 'id', q ->> 'uh', q ->> 'reservation_code', q ->> 'reservation_item_code',
-        nullif(i ->> 'data', '')::timestamptz, coalesce(i ->> 'item', ''), i ->> 'categoria', i ->> 'tipo',
+        nullif(i ->> 'data', '')::timestamptz, coalesce(i ->> 'item', ''), i ->> 'quantidade', i ->> 'categoria', i ->> 'tipo',
         nullif(i ->> 'tipo_id', '')::int, coalesce(nullif(i ->> 'valor', '')::numeric, 0),
         coalesce((i ->> 'estornado')::boolean, false), coalesce((i ->> 'diaria')::boolean, false),
         coalesce((i ->> 'produto')::boolean, false), i ->> 'origem', i ->> 'conta_tipo',
@@ -76,6 +77,7 @@ begin
       on conflict (id) do update set
         uh = excluded.uh, reservation_code = excluded.reservation_code,
         reservation_item_code = excluded.reservation_item_code, data = excluded.data, item = excluded.item,
+        quantidade = excluded.quantidade,
         categoria = excluded.categoria, tipo = excluded.tipo, tipo_id = excluded.tipo_id, valor = excluded.valor,
         estornado = excluded.estornado, diaria = excluded.diaria, produto = excluded.produto,
         origem = excluded.origem, conta_tipo = excluded.conta_tipo, titular = excluded.titular,
@@ -94,3 +96,66 @@ end;
 $$;
 revoke all on function public.pms_salvar_lancamentos(text, jsonb, boolean) from public;
 grant execute on function public.pms_salvar_lancamentos(text, jsonb, boolean) to anon, authenticated;
+
+-- Consumo detalhado para o hóspede: só o do próprio apto e da própria reserva.
+-- Não mostra diárias, pagamentos/créditos nem lançamentos estornados.
+create or replace function public.guest_lancamentos(p_guest_id uuid)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  st record;
+  achou boolean := false;
+  v_itens jsonb;
+  v_total numeric;
+  v_sync timestamptz;
+begin
+  for st in
+    select s.reservation_code, s.uh
+    from public.guests g
+    join public.pms_stays s on g.pms_stay_key = s.reservation_code || '|' || s.uh
+    where g.id = p_guest_id
+    limit 1
+  loop
+    achou := true;
+  end loop;
+  if not achou then
+    return jsonb_build_object('available', false);
+  end if;
+
+  with meus as (
+    select l.* from public.pms_lancamentos l
+    where public.normalizar_uh(l.uh) = public.normalizar_uh(st.uh)
+      and (
+        l.reservation_item_code is null and l.reservation_code is null
+        or upper(split_part(coalesce(l.reservation_item_code, l.reservation_code), '-', 1)) = upper(split_part(st.reservation_code, '-', 1))
+        or upper(split_part(coalesce(l.reservation_code, ''), '-', 1)) = upper(split_part(st.reservation_code, '-', 1))
+      )
+      and not l.estornado
+      and not l.diaria
+      and coalesce(l.tipo, '') !~* '(cr[eé]dito|pagamento|adiantamento|dep[oó]sito|estorno|desconto)'
+  )
+  select
+    coalesce(jsonb_agg(jsonb_build_object(
+      'data', m.data, 'item', m.item, 'quantidade', m.quantidade, 'valor', m.valor,
+      'origem', m.origem, 'categoria', m.categoria
+    ) order by m.data desc nulls last), '[]'::jsonb),
+    coalesce(sum(m.valor), 0)
+  into v_itens, v_total
+  from meus m;
+
+  select sincronizado_em into v_sync from public.pms_lancamentos_sync where id = 1;
+
+  return jsonb_build_object(
+    'available', v_sync is not null,
+    'synced_at', v_sync,
+    'total', v_total,
+    'itens', v_itens
+  );
+end;
+$$;
+revoke all on function public.guest_lancamentos(uuid) from public;
+grant execute on function public.guest_lancamentos(uuid) to anon, authenticated;

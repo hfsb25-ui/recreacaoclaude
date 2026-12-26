@@ -12,6 +12,7 @@ interface Lancamento {
   id: string;
   data: string | null;
   item: string;
+  quantidade: string | null;
   categoria: string | null;
   tipo: string | null;
   valor: number;
@@ -43,7 +44,7 @@ export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClos
       const [{ data, error }, { data: s }] = await Promise.all([
         db
           .from("pms_lancamentos")
-          .select("id, data, item, categoria, tipo, valor, estornado, diaria, origem, conta_tipo, titular, lancado_por, lancado_em")
+          .select("id, data, item, quantidade, categoria, tipo, valor, estornado, diaria, origem, conta_tipo, titular, lancado_por, lancado_em")
           .eq("uh", uh)
           .order("data", { ascending: false }),
         db.from("pms_lancamentos_sync").select("sincronizado_em").maybeSingle(),
@@ -114,7 +115,7 @@ export const ExtratoQuartoDialog = ({ uh, onClose }: { uh: string | null; onClos
                   {ls.map((l) => (
                     <li key={l.id} className={`flex items-start gap-3 px-3 py-2 text-sm ${l.estornado ? "opacity-50" : ""}`}>
                       <div className="min-w-0 flex-1">
-                        <div className={`font-medium ${l.estornado ? "line-through" : ""}`}>{l.item || "—"}</div>
+                        <div className={`font-medium ${l.estornado ? "line-through" : ""}`}>{l.quantidade && Number(String(l.quantidade).replace(",", ".")) !== 1 ? `${l.quantidade}× ` : ""}{l.item || "—"}</div>
                         <div className="text-xs text-muted-foreground">
                           {[hora(l.lancado_em || l.data), l.categoria, l.origem, l.tipo, l.lancado_por ? `por ${l.lancado_por}` : null, !l.titular && l.conta_tipo ? `conta ${l.conta_tipo}` : null]
                             .filter(Boolean)

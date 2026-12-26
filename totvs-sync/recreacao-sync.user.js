@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS
+// @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS (script único)
 // @namespace    https://github.com/hfsb25-ui/recreacaoclaude
-// @version      1.7.0
+// @version      2.0.0
 // @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") o consumo por apartamento (a cada 30 min) e os lançamentos de cada conta (extrato) do TOTVS PMS SaaS.
 // @match        https://gestaopms.totvshospitalidade.com/*
 // @run-at       document-start
@@ -68,9 +68,8 @@
   // Extrato: lançamentos de cada conta (item, data, valor), direto da tela "Extrato da conta" do PMS
   const LANCAMENTOS_URL = "https://exxcevxihbcgleopekvt.supabase.co/rest/v1/rpc/pms_salvar_lancamentos";
   const DEFAULT_BILLING_HOST = "https://group04.totvshospitalidade.com";
+  const DEFAULT_BOOKING_HOST = "https://group03.totvshospitalidade.com";
   const LANCAMENTOS_EVERY_MIN = 30;
-  const LANCAMENTOS_PAGE_SIZE = 100;
-  const LANCAMENTOS_MAX_PAGES = 60; // limite de segurança da lista de contas
   // =====================================
 
   const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
@@ -80,6 +79,7 @@
   let authHeaders = null;
   let apiBase = GM_getValue("apiBase", DEFAULT_API);
   let billingHost = GM_getValue("billingHost", DEFAULT_BILLING_HOST);
+  let bookingHost = GM_getValue("bookingHost", DEFAULT_BOOKING_HOST);
 
   const remember = (url, headers) => {
     if (!url || !PMS_HOST.test(url) || !headers) return;
@@ -97,6 +97,11 @@
     if (b && b[1] !== billingHost) {
       billingHost = b[1];
       GM_setValue("billingHost", billingHost);
+    }
+    const k = String(url).match(/^(https:\/\/group\d+\.totvshospitalidade\.com)\/booking\//i);
+    if (k && k[1] !== bookingHost) {
+      bookingHost = k[1];
+      GM_setValue("bookingHost", bookingHost);
     }
   };
 
@@ -680,78 +685,148 @@
   };
 
   // ---------- Extrato: lançamentos de cada apto hospedado ----------
-  const pmsGet = async (path) => {
-    const res = await origFetch.call(page, `${billingHost}${path}`, {
-      headers: { Accept: "application/json", ...(authHeaders || {}) },
-      credentials: "include",
-    });
-    if (!res.ok) throw new Error(`PMS respondeu ${res.status} em ${path.split("?")[0]}`);
-    return res.json();
+  // Caminho: hospedados (tela de reservas) → detalhe da reserva (traz a conta) → extrato da conta.
+  // Importante: só o cabeçalho de login; mandar cookies faz o navegador bloquear (CORS).
+  const pmsFetch = async (url, opcoes = {}) => {
+    const onde = url.split("?")[0].replace(/^https:\/\/[^/]+/, "").split("/").slice(0, 5).join("/");
+    for (let tentativa = 1; ; tentativa++) {
+      let res;
+      try {
+        res = await origFetch.call(page, url, {
+          ...opcoes,
+          headers: { Accept: "application/json", ...(opcoes.body ? { "Content-Type": "application/json" } : {}), ...(authHeaders || {}) },
+          credentials: "omit",
+        });
+      } catch (e) {
+        if (tentativa < 3) {
+          await sleep(2000 * tentativa);
+          continue;
+        }
+        throw new Error(`sem resposta do TOTVS em ${onde}`);
+      }
+      if (res.ok) return res.json();
+      if ([502, 503, 504].includes(res.status) && tentativa < 3) {
+        await sleep(2000 * tentativa);
+        continue;
+      }
+      throw new Error(`PMS respondeu ${res.status} em ${onde}`);
+    }
   };
+  const pmsGet = (path, host = billingHost) => pmsFetch(`${host}${path}`);
+  const pmsPost = (path, corpo) => pmsFetch(`${billingHost}${path}`, { method: "POST", body: JSON.stringify(corpo) });
+  const dia10 = (v) => String(v || "").slice(0, 10);
 
-  // Contas abertas de quem está no hotel agora (uma por apto/reserva)
-  const contasNaCasa = async () => {
-    const agora = Date.now();
-    const hoje = ymd(new Date());
+  // Quem está hospedado agora (um por apto/reserva)
+  const hospedadosAgora = async () => {
     const porReserva = new Map();
-    for (let p = 1; p <= LANCAMENTOS_MAX_PAGES; p++) {
-      const qs = new URLSearchParams({
-        accountStatusType: "1",
-        accountTypeId: "0",
-        guestIsMain: "false",
-        openedAccounts: "true",
-        page: String(p),
-        pageSize: String(LANCAMENTOS_PAGE_SIZE),
-        culture: "pt-BR",
-      });
-      const data = await pmsGet(`/cashoperation/api/account/search?${qs}`);
+    for (let p = 1; p <= 40; p++) {
+      const qs = new URLSearchParams({ guestReservationItemStatusId: "2", page: String(p), pageSize: "50", order: "", culture: "pt-BR" });
+      const data = await pmsGet(`/booking/api/booking/searchv2?${qs}`, bookingHost);
       const items = (data && data.items) || [];
-      for (const a of items) {
-        if (!a.roomNumber || !a.billingAccountId) continue;
-        const chegada = String(a.arrivalDate || "").slice(0, 10);
-        const saida = new Date(a.departureDate || 0).getTime();
-        if (!chegada || chegada > hoje || saida < agora - 864e5) continue; // só quem está na casa
-        const chave = a.reservationItemCode || `${a.reservationCode}|${a.roomNumber}`;
-        const atual = porReserva.get(chave);
-        if (!atual || (a.isMain && !atual.isMain)) porReserva.set(chave, a);
+      for (const g of items) {
+        if (!g.roomNumber || !g.reservationItemId) continue;
+        const atual = porReserva.get(g.reservationItemId);
+        if (!atual || (g.isMain && !atual.isMain)) porReserva.set(g.reservationItemId, g);
       }
       if (!data || !data.hasNext || !items.length) break;
+      await sleep(200);
     }
     return [...porReserva.values()];
   };
 
-  // Todos os lançamentos do apto (todas as contas da reserva). Nomes de hóspedes ficam de fora.
-  const lancamentosDoApto = async (conta) => {
+  // A conta do apto vem no detalhe da reserva. Guarda qual número da lista funciona.
+  let campoDetalhe = GM_getValue("campoDetalheReserva", "");
+  const contaDoApto = async (g) => {
+    const campos = ["id", "guestReservationItemId", "reservationItemId", "guestId"];
+    const ordem = campoDetalhe ? [campoDetalhe, ...campos.filter((c) => c !== campoDetalhe)] : campos;
+    for (const campo of ordem) {
+      if (!g[campo]) continue;
+      try {
+        const d = await pmsGet(`/booking/api/booking/searchDetails/${encodeURIComponent(g[campo])}?culture=pt-BR`, bookingHost);
+        const mesmoApto = d && (!d.roomNumber || String(d.roomNumber).toUpperCase() === String(g.roomNumber).toUpperCase());
+        if (d && d.billingAccountId && mesmoApto) {
+          if (campo !== campoDetalhe) {
+            campoDetalhe = campo;
+            GM_setValue("campoDetalheReserva", campo);
+          }
+          return { billingAccountId: d.billingAccountId, reservationCode: d.reservationCode || "" };
+        }
+      } catch (e) {
+        // tenta o próximo número
+      }
+    }
+    return null;
+  };
+
+  // Lançamentos do apto: uma linha por produto (ex.: "2× Coca"). O que é de antes do check-in fica de fora.
+  // Nomes de hóspedes não vão para o app.
+  const lancamentosDoApto = async (g, conta) => {
     const d = await pmsGet(`/pmsbilling/api/BillingAccount/${encodeURIComponent(conta.billingAccountId)}/accountentriescomplete?culture=pt-BR`);
+    const contasDaReserva = (d && d.billingAccountWithAccounts) || [];
+    const ids = contasDaReserva.flatMap((acc) => (acc.billingAccounts || []).map((b) => b.billingAccountId)).filter(Boolean);
+    const filhosPorItem = new Map();
+    try {
+      const st = await pmsPost(`/pmsbilling/api/BillingAccount/statement?culture=pt-BR`, {
+        billingAccountId: conta.billingAccountId,
+        billingAccountClosureType: 3,
+        nextCallAccount: false,
+        billingAccountIdSelectedList: ids.length ? ids : [conta.billingAccountId],
+      });
+      for (const b of (st && st.billingAccounts) || []) {
+        for (const it of b.billingAccountItems || []) {
+          if (it.billingAccountItemId && (it.billingAccountChildrenItems || []).length) filhosPorItem.set(it.billingAccountItemId, it.billingAccountChildrenItems);
+        }
+      }
+    } catch (e) {
+      console.warn("[Recreação] produtos do extrato", g.roomNumber, e);
+    }
     const itens = [];
-    for (const acc of (d && d.billingAccountWithAccounts) || []) {
+    for (const acc of contasDaReserva) {
+      const checkin = dia10(acc.reservationItemArrivalDate || acc.arrivalDate);
       for (const ba of acc.billingAccounts || []) {
         for (const it of ba.billingAccountItems || []) {
-          itens.push({
-            id: it.billingAccountItemId,
-            data: it.billingAccountItemDate || it.creationTime || null,
-            item: it.billingItemName || it.billingAccountItemTypeName || "",
+          const data = it.billingAccountItemDate || it.creationTime || null;
+          if (checkin && dia10(data) && dia10(data) < checkin) continue; // ex.: pagamento antecipado
+          const base = {
+            data,
             categoria: it.billingItemCategoryName || null,
             tipo: it.billingAccountItemTypeName || null,
             tipo_id: it.billingAccountItemTypeId ?? null,
-            valor: Number(it.total) || 0,
             estornado: !!it.wasReversed,
             diaria: !!it.daily,
             produto: !!it.isProduct,
-            origem: it.originName || null,
+            origem: it.originName || it.billingItemName || null,
             conta_tipo: acc.accountTypeName || null,
             titular: !!acc.isHolder,
             lancado_por: it.creatorUserName || null,
             lancado_em: it.creationTime || null,
-          });
+          };
+          const filhos = (filhosPorItem.get(it.billingAccountItemId) || it.billingAccountChildrenItems || []).filter(
+            (c) => c && c.billingItemName && c.billingAccountItemId && !c.isTribute,
+          );
+          if (filhos.length) {
+            for (const c of filhos) {
+              itens.push({
+                ...base,
+                id: c.billingAccountItemId,
+                item: c.billingItemName,
+                quantidade: c.quantity != null ? String(c.quantity) : null,
+                valor: Number(c.total) || 0,
+                estornado: base.estornado || !!c.wasReversed,
+                origem: c.posName || base.origem,
+              });
+            }
+          } else if (it.billingAccountItemId) {
+            itens.push({ ...base, id: it.billingAccountItemId, item: it.billingItemName || it.billingAccountItemTypeName || "", quantidade: null, valor: Number(it.total) || 0 });
+          }
         }
       }
     }
     return {
       reservation_code: conta.reservationCode || null,
-      reservation_item_code: conta.reservationItemCode || null,
-      uh: String(conta.roomNumber),
-      itens: itens.filter((x) => x.id),
+      reservation_item_code: g.reservationItemCode || null,
+      uh: String(g.roomNumber),
+      itens,
     };
   };
 
@@ -766,16 +841,18 @@
     }
     lancamentosRunning = true;
     try {
-      const contas = await contasNaCasa();
-      if (!contas.length) throw new Error("nenhuma conta aberta de hóspede na casa");
+      const hospedes = await hospedadosAgora();
+      if (!hospedes.length) throw new Error("nenhum hospedado encontrado");
       const quartos = [];
       let falhas = 0;
-      for (const c of contas) {
+      for (const g of hospedes) {
         try {
-          quartos.push(await lancamentosDoApto(c));
+          const conta = await contaDoApto(g);
+          if (!conta) throw new Error("conta não encontrada");
+          quartos.push(await lancamentosDoApto(g, conta));
         } catch (e) {
           falhas++;
-          console.warn("[Recreação] extrato do apto", c.roomNumber, e);
+          console.warn("[Recreação] extrato do apto", g.roomNumber, e);
         }
         await sleep(150); // não sobrecarrega o PMS
       }

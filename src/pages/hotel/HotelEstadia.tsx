@@ -13,6 +13,21 @@ interface Consumo {
   [k: string]: unknown;
 }
 
+interface Lancamento {
+  data: string | null;
+  item: string;
+  quantidade: string | null;
+  valor: number;
+  origem: string | null;
+}
+
+interface Extrato {
+  available: boolean;
+  synced_at?: string;
+  total?: number;
+  itens?: Lancamento[];
+}
+
 interface Estadia {
   uh: string;
   arrival_date: string | null;
@@ -40,6 +55,14 @@ const atualizado = (iso: string) => {
   return ymd(d) === ymd(new Date()) ? `hoje às ${hm}` : `${d.toLocaleDateString("pt-BR")} às ${hm}`;
 };
 
+const diaSemana = (iso: string | null) =>
+  iso ? new Date(iso).toLocaleDateString("pt-BR", { weekday: "long", day: "2-digit", month: "2-digit" }) : "Sem data";
+const hora = (iso: string | null) => (iso ? new Date(iso).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "");
+const qtd = (q: string | null) => {
+  const n = Number(String(q ?? "").replace(",", "."));
+  return n && n !== 1 ? `${Number.isInteger(n) ? n : n.toLocaleString("pt-BR")}× ` : "";
+};
+
 const noites = (a: string, b: string) => {
   const ini = new Date(ymd(new Date(a)));
   const fim = new Date(ymd(new Date(b)));
@@ -53,6 +76,7 @@ const HotelEstadia = () => {
   const info = useHotelInfo();
   const [estadia, setEstadia] = useState<Estadia | null>(null);
   const [consumo, setConsumo] = useState<Consumo | null>(null);
+  const [extrato, setExtrato] = useState<Extrato | null>(null);
   const [carregou, setCarregou] = useState(false);
   const [mostrar, setMostrar] = useState(false);
 
@@ -65,11 +89,13 @@ const HotelEstadia = () => {
     (async () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const rpc = supabase as any;
-      const [{ data: e }, { data: c }] = await Promise.all([
+      const [{ data: e }, { data: x }, { data: c }] = await Promise.all([
         rpc.rpc("guest_stay_info", { p_guest_id: guest.id }),
+        rpc.rpc("guest_lancamentos", { p_guest_id: guest.id }),
         rpc.rpc("guest_consumption", { p_guest_id: guest.id }),
       ]);
       if (e && !Array.isArray(e) && e.uh) setEstadia(e as Estadia);
+      if (x && !Array.isArray(x) && x.available) setExtrato(x as Extrato);
       if (c && !Array.isArray(c)) setConsumo(c as Consumo);
       setCarregou(true);
     })();
@@ -84,6 +110,16 @@ const HotelEstadia = () => {
       : null;
   const ultimoDia = estadia?.departure_date ? ymd(new Date(estadia.departure_date)) === ymd(new Date()) : false;
   const linhas = consumo?.available ? LINHAS.filter((l) => Number(consumo[l.key] ?? 0) > 0) : [];
+  const temExtrato = !!extrato?.available;
+  const temValores = temExtrato || !!consumo?.available;
+  const dias = (() => {
+    const m = new Map<string, Lancamento[]>();
+    for (const l of extrato?.itens ?? []) {
+      const k = diaSemana(l.data);
+      m.set(k, [...(m.get(k) ?? []), l]);
+    }
+    return [...m.entries()];
+  })();
   const valor = (v: number) => (mostrar ? brl(v) : "R$ •••");
 
   return (
@@ -155,7 +191,7 @@ const HotelEstadia = () => {
             <h2 id="consumo" className="text-xl font-bold" style={FONTE_TITULO}>
               Meu consumo
             </h2>
-            {consumo?.available && (
+            {temValores && (
               <button
                 type="button"
                 onClick={() => setMostrar((m) => !m)}
@@ -170,6 +206,45 @@ const HotelEstadia = () => {
 
           {!carregou ? (
             <p className="text-sm text-[#5B6B60]">Carregando…</p>
+          ) : temExtrato ? (
+            <>
+              {dias.length === 0 ? (
+                <p className="py-2 text-sm text-[#5B6B60]">Nenhum consumo lançado até agora.</p>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {dias.map(([dia, itens]) => (
+                    <div key={dia}>
+                      <h3 className="pb-1 text-[13px] font-bold uppercase tracking-wide text-[#5B6B60]">{dia}</h3>
+                      <ul className="flex flex-col">
+                        {itens.map((l, i) => (
+                          <li key={i} className="flex items-start justify-between gap-3 border-b border-[#E6EAE3] py-2.5 text-[15px]">
+                            <span className="min-w-0">
+                              <span className="block font-semibold">
+                                {qtd(l.quantidade)}
+                                {l.item || "Lançamento"}
+                              </span>
+                              <span className="block text-[13px] text-[#5B6B60]">
+                                {[hora(l.data), l.origem].filter(Boolean).join(" · ")}
+                              </span>
+                            </span>
+                            <span className="shrink-0 font-bold tabular-nums">{valor(Number(l.valor))}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex justify-between pt-1 text-[19px] font-extrabold" style={FONTE_TITULO}>
+                <span>Total</span>
+                <span className="tabular-nums">{valor(Number(extrato?.total ?? 0))}</span>
+              </div>
+              <p className="text-[13px] leading-relaxed text-[#5B6B60]">
+                {extrato?.synced_at && <>Atualizado {atualizado(extrato.synced_at)}. </>}
+                Lançamentos recentes podem levar até 30 minutos. Diárias e pagamentos não aparecem aqui; os valores finais
+                são conferidos na recepção, no check-out.
+              </p>
+            </>
           ) : !consumo?.available ? (
             <p className="text-[15px] text-[#3D4A41]">
               O consumo aparece aqui quando a sua conta estiver no sistema do hotel. Se tiver dúvidas, fale com a recepção.

@@ -94,7 +94,14 @@ const HotelHome = () => {
     }
     (async () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const { data } = await (supabase as any).rpc("guest_consumption", { p_guest_id: guest.id });
+      const rpc = supabase as any;
+      // consumo detalhado (extrato); se ainda não houver, usa o resumo antigo
+      const { data: x } = await rpc.rpc("guest_lancamentos", { p_guest_id: guest.id });
+      if (x && !Array.isArray(x) && x.available) {
+        setConsumo({ total: Number(x.total ?? 0), synced_at: x.synced_at });
+        return;
+      }
+      const { data } = await rpc.rpc("guest_consumption", { p_guest_id: guest.id });
       if (data && !Array.isArray(data) && data.available) {
         setConsumo({ total: Number(data.total ?? 0), synced_at: data.synced_at });
       }
