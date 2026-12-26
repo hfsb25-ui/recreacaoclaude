@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS
 // @namespace    https://github.com/hfsb25-ui/recreacaoclaude
-// @version      1.6.0
-// @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") e o consumo por apartamento (a cada 30 min) do TOTVS PMS SaaS.
+// @version      1.7.0
+// @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") o consumo por apartamento (a cada 30 min) e os lançamentos de cada conta (extrato) do TOTVS PMS SaaS.
 // @match        https://gestaopms.totvshospitalidade.com/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
@@ -65,6 +65,12 @@
   const JWT_RE = /eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g;
   const CONSUMPTION_EVERY_MIN = 30; // de quanto em quanto tempo atualiza o consumo
   const CONSUMPTION_HOURS = [7, 23]; // só atualiza o consumo entre estes horários
+  // Extrato: lançamentos de cada conta (item, data, valor), direto da tela "Extrato da conta" do PMS
+  const LANCAMENTOS_URL = "https://exxcevxihbcgleopekvt.supabase.co/rest/v1/rpc/pms_salvar_lancamentos";
+  const DEFAULT_BILLING_HOST = "https://group04.totvshospitalidade.com";
+  const LANCAMENTOS_EVERY_MIN = 30;
+  const LANCAMENTOS_PAGE_SIZE = 100;
+  const LANCAMENTOS_MAX_PAGES = 60; // limite de segurança da lista de contas
   // =====================================
 
   const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
@@ -73,6 +79,7 @@
   // ---------- 1) Captura o login que o próprio PMS usa nas chamadas ----------
   let authHeaders = null;
   let apiBase = GM_getValue("apiBase", DEFAULT_API);
+  let billingHost = GM_getValue("billingHost", DEFAULT_BILLING_HOST);
 
   const remember = (url, headers) => {
     if (!url || !PMS_HOST.test(url) || !headers) return;
@@ -85,6 +92,11 @@
     if (m && m[1] !== apiBase) {
       apiBase = m[1];
       GM_setValue("apiBase", apiBase);
+    }
+    const b = String(url).match(/^(https:\/\/group\d+\.totvshospitalidade\.com)\/(cashoperation|pmsbilling)\//i);
+    if (b && b[1] !== billingHost) {
+      billingHost = b[1];
+      GM_setValue("billingHost", billingHost);
     }
   };
 
@@ -667,6 +679,127 @@
     refreshBadge();
   };
 
+  // ---------- Extrato: lançamentos de cada apto hospedado ----------
+  const pmsGet = async (path) => {
+    const res = await origFetch.call(page, `${billingHost}${path}`, {
+      headers: { Accept: "application/json", ...(authHeaders || {}) },
+      credentials: "include",
+    });
+    if (!res.ok) throw new Error(`PMS respondeu ${res.status} em ${path.split("?")[0]}`);
+    return res.json();
+  };
+
+  // Contas abertas de quem está no hotel agora (uma por apto/reserva)
+  const contasNaCasa = async () => {
+    const agora = Date.now();
+    const hoje = ymd(new Date());
+    const porReserva = new Map();
+    for (let p = 1; p <= LANCAMENTOS_MAX_PAGES; p++) {
+      const qs = new URLSearchParams({
+        accountStatusType: "1",
+        accountTypeId: "0",
+        guestIsMain: "false",
+        openedAccounts: "true",
+        page: String(p),
+        pageSize: String(LANCAMENTOS_PAGE_SIZE),
+        culture: "pt-BR",
+      });
+      const data = await pmsGet(`/cashoperation/api/account/search?${qs}`);
+      const items = (data && data.items) || [];
+      for (const a of items) {
+        if (!a.roomNumber || !a.billingAccountId) continue;
+        const chegada = String(a.arrivalDate || "").slice(0, 10);
+        const saida = new Date(a.departureDate || 0).getTime();
+        if (!chegada || chegada > hoje || saida < agora - 864e5) continue; // só quem está na casa
+        const chave = a.reservationItemCode || `${a.reservationCode}|${a.roomNumber}`;
+        const atual = porReserva.get(chave);
+        if (!atual || (a.isMain && !atual.isMain)) porReserva.set(chave, a);
+      }
+      if (!data || !data.hasNext || !items.length) break;
+    }
+    return [...porReserva.values()];
+  };
+
+  // Todos os lançamentos do apto (todas as contas da reserva). Nomes de hóspedes ficam de fora.
+  const lancamentosDoApto = async (conta) => {
+    const d = await pmsGet(`/pmsbilling/api/BillingAccount/${encodeURIComponent(conta.billingAccountId)}/accountentriescomplete?culture=pt-BR`);
+    const itens = [];
+    for (const acc of (d && d.billingAccountWithAccounts) || []) {
+      for (const ba of acc.billingAccounts || []) {
+        for (const it of ba.billingAccountItems || []) {
+          itens.push({
+            id: it.billingAccountItemId,
+            data: it.billingAccountItemDate || it.creationTime || null,
+            item: it.billingItemName || it.billingAccountItemTypeName || "",
+            categoria: it.billingItemCategoryName || null,
+            tipo: it.billingAccountItemTypeName || null,
+            tipo_id: it.billingAccountItemTypeId ?? null,
+            valor: Number(it.total) || 0,
+            estornado: !!it.wasReversed,
+            diaria: !!it.daily,
+            produto: !!it.isProduct,
+            origem: it.originName || null,
+            conta_tipo: acc.accountTypeName || null,
+            titular: !!acc.isHolder,
+            lancado_por: it.creatorUserName || null,
+            lancado_em: it.creationTime || null,
+          });
+        }
+      }
+    }
+    return {
+      reservation_code: conta.reservationCode || null,
+      reservation_item_code: conta.reservationItemCode || null,
+      uh: String(conta.roomNumber),
+      itens: itens.filter((x) => x.id),
+    };
+  };
+
+  let lancamentosStatus = "";
+  let lancamentosRunning = false;
+  const runLancamentos = async (force = false) => {
+    if (lancamentosRunning || SYNC_KEY.startsWith("COLE_AQUI") || !authHeaders) return;
+    const h = new Date().getHours();
+    if (!force) {
+      if (h < CONSUMPTION_HOURS[0] || h >= CONSUMPTION_HOURS[1]) return;
+      if (Date.now() - GM_getValue("lastLancamentos", 0) < LANCAMENTOS_EVERY_MIN * 60000) return;
+    }
+    lancamentosRunning = true;
+    try {
+      const contas = await contasNaCasa();
+      if (!contas.length) throw new Error("nenhuma conta aberta de hóspede na casa");
+      const quartos = [];
+      let falhas = 0;
+      for (const c of contas) {
+        try {
+          quartos.push(await lancamentosDoApto(c));
+        } catch (e) {
+          falhas++;
+          console.warn("[Recreação] extrato do apto", c.roomNumber, e);
+        }
+        await sleep(150); // não sobrecarrega o PMS
+      }
+      if (!quartos.length) throw new Error("não consegui ler nenhum extrato");
+      const r = await gmRequest({
+        method: "POST",
+        url: LANCAMENTOS_URL,
+        headers: { "Content-Type": "application/json", apikey: SUPABASE_PUBLIC_KEY, Authorization: `Bearer ${SUPABASE_PUBLIC_KEY}` },
+        data: JSON.stringify({ p_chave: SYNC_KEY, p_quartos: quartos, p_completo: falhas === 0 }),
+      });
+      if (r.status < 200 || r.status >= 300) throw new Error(`banco respondeu ${r.status}: ${(r.responseText || "").slice(0, 120)}`);
+      GM_setValue("lastLancamentos", Date.now());
+      const total = quartos.reduce((n, q) => n + q.itens.length, 0);
+      const t = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+      lancamentosStatus = `extrato às ${t} (${quartos.length} aptos, ${total} lançamentos${falhas ? `, ${falhas} com erro` : ""})`;
+    } catch (e) {
+      console.warn("[Recreação] extrato", e);
+      lancamentosStatus = `extrato: ${e.message}`;
+    } finally {
+      lancamentosRunning = false;
+      refreshBadge();
+    }
+  };
+
   // ---------- 4) Aviso discreto no canto da tela ----------
   // Só uma bolinha verde (tudo certo) ou vermelha (problema). Clicando, abre o texto e o botão de sincronizar.
   let badge, dot, panel, panelText;
@@ -692,6 +825,7 @@
       e.stopPropagation();
       run(true);
       runConsumption(true);
+      runLancamentos(true);
     });
     panel.append(panelText, btn);
     dot = document.createElement("div");
@@ -709,7 +843,7 @@
     if (!document.body) return;
     if (!badge) build();
     const allOk = ok && consumptionOk;
-    const full = [text, consumptionStatus, previsaoStatus].filter(Boolean).join(" · ");
+    const full = [text, consumptionStatus, lancamentosStatus, previsaoStatus].filter(Boolean).join(" · ");
     const working = /^🔄/.test(text);
     dot.style.background = working ? "#F2B13B" : allOk ? "#16a34a" : "#dc2626";
     dot.title = `${full}\n(clique para ver detalhes)`;
@@ -798,9 +932,11 @@
   const start = () => {
     setTimeout(() => run(), 20000); // espera o PMS carregar e fazer as primeiras chamadas
     setTimeout(() => runConsumption(), 40000);
+    setTimeout(() => runLancamentos(), 70000);
     setInterval(() => {
       run(); // confere a cada 5 minutos se a sincronização do dia já foi feita
       runConsumption(); // e se já está na hora de atualizar o consumo
+      runLancamentos(); // e os lançamentos (extrato) de cada apto
     }, 5 * 60000);
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

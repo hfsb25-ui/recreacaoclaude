@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { BedDouble, RefreshCw, Search, Users, Baby, AlertTriangle, MessageCircle } from "lucide-react";
+import { BedDouble, RefreshCw, Search, Users, Baby, AlertTriangle, MessageCircle, Receipt } from "lucide-react";
+import { ExtratoQuartoDialog } from "@/components/admin/ExtratoQuartoDialog";
 import { MensagemQuartoDialog, type QuartoAlvo } from "@/components/admin/MensagemQuartoDialog";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
@@ -43,6 +44,7 @@ export const PmsStaysManager = () => {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [query, setQuery] = useState("");
   const [mensagemPara, setMensagemPara] = useState<QuartoAlvo | null>(null);
+  const [extratoDe, setExtratoDe] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -168,7 +170,7 @@ export const PmsStaysManager = () => {
                 <th className="p-2 font-medium">Entrada</th>
                 <th className="p-2 font-medium">Saída</th>
                 <th className="p-2 font-medium">Status</th>
-                <th className="p-2 font-medium sr-only">Mensagem</th>
+                <th className="p-2 font-medium sr-only">Ações</th>
               </tr>
             </thead>
             <tbody>
@@ -185,7 +187,16 @@ export const PmsStaysManager = () => {
                       {s.status?.toLowerCase().includes("check") ? "Hospedado" : "Chega hoje"}
                     </Badge>
                   </td>
-                  <td className="p-2 text-right">
+                  <td className="p-2 text-right whitespace-nowrap">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setExtratoDe(s.uh)}
+                      aria-label={`Ver o extrato do apto ${s.uh}`}
+                    >
+                      <Receipt className="h-4 w-4 sm:mr-1.5" />
+                      <span className="hidden sm:inline">Extrato</span>
+                    </Button>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -203,6 +214,7 @@ export const PmsStaysManager = () => {
         </div>
       )}
       <MensagemQuartoDialog alvo={mensagemPara} onClose={() => setMensagemPara(null)} />
+      <ExtratoQuartoDialog uh={extratoDe} onClose={() => setExtratoDe(null)} />
       <p className="text-xs text-muted-foreground">
         Os dados vêm do TOTVS PMS e são apagados automaticamente após o check-out.
       </p>
