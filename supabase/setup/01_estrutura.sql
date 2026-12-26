@@ -4780,15 +4780,17 @@ begin
       )
       and not l.estornado
       and not l.diaria
-      and l.valor > 0
-      and coalesce(l.tipo, '') !~* '(cr[eé]dito|pagamento|adiantamento|dep[oó]sito|estorno|desconto|receb)'
+      -- no TOTVS o consumo é "Débito" com valor negativo; desconto é "Débito" positivo (entra abatendo)
+      -- créditos/pagamentos e estornos ficam de fora
+      and l.tipo ilike 'd_bito'
+      and (l.valor < 0 or l.item ilike '%desconto%')
   )
   select
     coalesce(jsonb_agg(jsonb_build_object(
-      'data', m.data, 'item', m.item, 'quantidade', m.quantidade, 'valor', m.valor,
+      'data', m.data, 'item', m.item, 'quantidade', m.quantidade, 'valor', -m.valor,
       'origem', m.origem, 'categoria', m.categoria
     ) order by m.data desc nulls last), '[]'::jsonb),
-    coalesce(sum(m.valor), 0)
+    coalesce(sum(-m.valor), 0)
   into v_itens, v_total
   from meus m;
 
