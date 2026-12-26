@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Recreação HFSB – Sincronizar hóspedes e consumo do PMS (script único)
 // @namespace    https://github.com/hfsb25-ui/recreacaoclaude
-// @version      2.0.0
+// @version      2.0.1
 // @description  Envia ao app de Recreação os hóspedes na casa (2 vezes por dia: manhã e 20h, relatório "Hóspedes na Casa") o consumo por apartamento (a cada 30 min) e os lançamentos de cada conta (extrato) do TOTVS PMS SaaS.
 // @match        https://gestaopms.totvshospitalidade.com/*
 // @run-at       document-start
@@ -841,11 +841,15 @@
     }
     lancamentosRunning = true;
     try {
+      lancamentosStatus = "extrato: lendo os hospedados…";
+      refreshBadge();
       const hospedes = await hospedadosAgora();
       if (!hospedes.length) throw new Error("nenhum hospedado encontrado");
       const quartos = [];
       let falhas = 0;
-      for (const g of hospedes) {
+      for (const [n, g] of hospedes.entries()) {
+        lancamentosStatus = `extrato: lendo apto ${g.roomNumber} (${n + 1} de ${hospedes.length})…`;
+        if (n % 5 === 0) refreshBadge();
         try {
           const conta = await contaDoApto(g);
           if (!conta) throw new Error("conta não encontrada");
